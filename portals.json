@@ -1,7 +1,7 @@
 {
   "settings": {
-    "max_apify_calls_per_run": 3,
-    "apify_batch_size": 10,
+    "max_apify_calls_per_run": 5,
+    "apify_batch_size": 6,
     "max_apify_urls_per_run": 25,
     "max_pdf_mb": 5,
     "max_total_email_attachments_mb": 18,
