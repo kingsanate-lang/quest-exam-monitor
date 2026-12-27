@@ -119,32 +119,42 @@ class EmailSendError(RuntimeError):
     """Raised when Gmail SMTP configuration or delivery fails."""
 
 
+def _make_legacy_ssl_context():
+    ctx = ssl.create_default_context()
+    ctx.check_hostname = False
+    ctx.verify_mode = ssl.CERT_NONE
+    ctx.options |= getattr(ssl, "OP_LEGACY_SERVER_CONNECT", 0x4)
+    try:
+        ctx.set_ciphers("DEFAULT:@SECLEVEL=1")
+    except ssl.SSLError:
+        pass
+    return ctx
+
+
 class LegacySSLAdapter(HTTPAdapter):
-    """Allows legacy TLS renegotiation & older ciphers used by Indian .gov.in / .nic.in servers on OpenSSL 3."""
+    """Allows legacy TLS renegotiation & older ciphers used by Indian .gov.in / .nic.in servers on OpenSSL 3 (both direct and via HTTP proxy)."""
 
     def init_poolmanager(self, connections, maxsize, block=False, **pool_kwargs):
-        ctx = ssl.create_default_context()
-        ctx.check_hostname = False
-        ctx.verify_mode = ssl.CERT_NONE
-        ctx.options |= getattr(ssl, "OP_LEGACY_SERVER_CONNECT", 0x4)
-        try:
-            ctx.set_ciphers("DEFAULT:@SECLEVEL=1")
-        except ssl.SSLError:
-            pass
-        pool_kwargs["ssl_context"] = ctx
+        pool_kwargs["ssl_context"] = _make_legacy_ssl_context()
         return super().init_poolmanager(connections, maxsize, block=block, **pool_kwargs)
+
+    def proxy_manager_for(self, proxy, **proxy_kwargs):
+        proxy_kwargs["ssl_context"] = _make_legacy_ssl_context()
+        return super().proxy_manager_for(proxy, **proxy_kwargs)
 
     def cert_verify(self, conn, url, verify, cert):
         # SSL verification is intentionally disabled on ctx for Indian govt self-signed/legacy certs
         return
 
 
-def build_legacy_session():
+def build_legacy_session(proxy_url=None):
     session = requests.Session()
     adapter = LegacySSLAdapter(pool_connections=16, pool_maxsize=16)
     session.mount("https://", adapter)
     session.mount("http://", adapter)
     session.headers.update(BROWSER_HEADERS)
+    if proxy_url:
+        session.proxies.update({"http": proxy_url, "https": proxy_url})
     return session
 
 
@@ -456,12 +466,12 @@ def send_email(subject, body, attachments=None, max_total_bytes=18 * 1024 * 1024
 
 
 # ---------------------------------------------------------------------------
-# Tier 1: Fast Direct HTTP Fetch (Legacy SSL enabled for OpenSSL 3)
+# Tier 1 / Tier 3: Fast HTTP Fetch (Direct OR via Apify India Residential Proxy)
 # ---------------------------------------------------------------------------
-def fetch_single_url_http(url, timeout_sec=15):
-    """Fast direct HTTP fetch supporting legacy TLS servers (HPPSC, MPPSC, WBPSC, etc.)."""
+def fetch_single_url_http(url, timeout_sec=15, proxy_url=None):
+    """Fast HTTP fetch supporting legacy TLS servers (HPPSC, MPPSC, WBPSC, Goa, Tripura, UKPSC, etc.)."""
     try:
-        session = build_legacy_session()
+        session = build_legacy_session(proxy_url=proxy_url)
         resp = session.get(url, timeout=timeout_sec, verify=False, allow_redirects=True)
         if resp.status_code >= 400:
             return None, f"HTTP {resp.status_code}"
@@ -477,7 +487,7 @@ def fetch_single_url_http(url, timeout_sec=15):
         for src in iframe_srcs[:2]:
             iframe_url = urljoin(final_url, src)
             try:
-                ir = session.get(iframe_url, timeout=min(timeout_sec, 10), verify=False)
+                ir = session.get(iframe_url, timeout=min(timeout_sec, 12), verify=False)
                 if ir.status_code == 200:
                     sub_links = extract_links_from_html(ir.text or "")
                     sub_filtered = filter_and_tag_links(ir.url or iframe_url, sub_links)
@@ -488,7 +498,54 @@ def fetch_single_url_http(url, timeout_sec=15):
 
         return None, f"HTTP {resp.status_code} but 0 matching exam notices in static HTML"
     except Exception as exc:
-        return None, f"HTTP {type(exc).__name__} — {str(exc)[:140]}"
+        err_txt = str(exc)
+        if proxy_url:
+            err_txt = re.sub(r"http://[^@\s]+@proxy\.apify\.com:\d+", "http://***@proxy.apify.com:8000", err_txt)
+        return None, f"HTTP {type(exc).__name__} — {err_txt[:140]}"
+
+
+def get_apify_proxy_password():
+    """Fetch Apify Proxy password from /v2/users/me using APIFY_API_TOKEN (never logged)."""
+    token = re.sub(r"\s+", "", os.environ.get("APIFY_API_TOKEN", ""))
+    if not token:
+        return None, "APIFY_API_TOKEN secret is empty"
+    try:
+        resp = requests.get(
+            "https://api.apify.com/v2/users/me",
+            headers={"Authorization": f"Bearer {token}"},
+            timeout=15,
+        )
+        if resp.status_code == 402:
+            return None, "Apify monthly free credit ($5) exhausted (HTTP 402)"
+        if resp.status_code in (401, 403):
+            return None, f"Apify auth error (HTTP {resp.status_code})"
+        if resp.status_code >= 400:
+            return None, f"Apify /users/me HTTP {resp.status_code}"
+        data = resp.json().get("data") or {}
+        proxy_info = data.get("proxy") or {}
+        pwd = (proxy_info.get("password") or "").strip()
+        if not pwd:
+            return None, "Apify account proxy password not available"
+        return pwd, None
+    except Exception as exc:
+        err_msg = str(exc).replace(token, "***")
+        return None, f"Apify /users/me error: {type(exc).__name__} — {err_msg[:120]}"
+
+
+def fetch_url_via_apify_http_proxy(url, proxy_password, session_seed, timeout_sec=25):
+    """Fetch a geo-blocked or legacy-SSL Indian portal via Apify's Indian Residential Proxy (rotates IP on retry)."""
+    last_err = None
+    for attempt in range(1, 3):
+        session_id = f"q{session_seed}a{attempt}"
+        proxy_url = f"http://groups-RESIDENTIAL,country-IN,session-{session_id}:{proxy_password}@proxy.apify.com:8000"
+        filtered, err = fetch_single_url_http(url, timeout_sec=timeout_sec, proxy_url=proxy_url)
+        if filtered:
+            return filtered, None
+        last_err = err
+        # If page returned 200 with 0 matching notices, it's likely a JS SPA — no point retrying static HTTP
+        if err and "0 matching exam notices" in err:
+            break
+    return None, last_err
 
 
 # ---------------------------------------------------------------------------
@@ -920,18 +977,141 @@ async def run_monitor():
     )
 
     # -----------------------------------------------------------------------
-    # Phase 2: Batched Apify India Residential Proxy Fallback
+    # Phase 2A: Direct Apify Indian Residential HTTP Proxy (Fast, Legacy-SSL, Zero Actor Compute!)
     # -----------------------------------------------------------------------
-    max_apify_runs = int(settings.get("max_apify_calls_per_run", 3))
-    apify_batch_size = int(settings.get("apify_batch_size", 10))
+    max_apify_runs = int(settings.get("max_apify_calls_per_run", 5))
+    apify_batch_size = int(settings.get("apify_batch_size", 6))
     max_apify_urls = int(settings.get("max_apify_urls_per_run", max_apify_runs * apify_batch_size))
     apify_runs_used = 0
     apify_urls_attempted = 0
     apify_disabled_reason = None
 
+    remaining_for_apify_pw = []
     if failed_direct:
-        eligible = failed_direct[:max_apify_urls]
-        overflow = failed_direct[max_apify_urls:]
+        proxy_password, proxy_err = await asyncio.to_thread(get_apify_proxy_password)
+        if proxy_password:
+            log(
+                f"Phase 2A (Apify India HTTP Proxy + Legacy SSL): testing {len(failed_direct)} blocked URLs "
+                "(no Docker compute cost)..."
+            )
+            proxy_sem = asyncio.Semaphore(6)
+
+            async def _try_proxy_http(idx, r):
+                async with proxy_sem:
+                    try:
+                        filtered, err = await asyncio.wait_for(
+                            asyncio.to_thread(
+                                fetch_url_via_apify_http_proxy,
+                                r["url"],
+                                proxy_password,
+                                idx + 1,
+                                25,
+                            ),
+                            timeout=60,
+                        )
+                        return filtered, err
+                    except asyncio.TimeoutError:
+                        return None, "Apify HTTP proxy timed out after 60s"
+                    except Exception as exc:
+                        return None, f"Apify HTTP proxy error: {type(exc).__name__}"
+
+            proxy_results = await asyncio.gather(
+                *[_try_proxy_http(i, r) for i, r in enumerate(failed_direct)]
+            )
+            http_proxy_ok = 0
+            for r, (filtered, err) in zip(failed_direct, proxy_results):
+                if filtered:
+                    r["filtered"] = filtered
+                    r["method"] = "APIFY"
+                    r["error"] = None
+                    http_proxy_ok += 1
+                else:
+                    r["apify_http_error"] = err
+                    remaining_for_apify_pw.append(r)
+            log(
+                f"Phase 2A (Apify India HTTP Proxy) recovered {http_proxy_ok}/{len(failed_direct)} URLs; "
+                f"{len(remaining_for_apify_pw)} need JS/Playwright over India proxy."
+            )
+
+            # Phase 2B: Local Stealth Playwright through Apify Indian Residential Proxy (handles JS SPAs like SSC!)
+            if remaining_for_apify_pw:
+                log(
+                    f"Phase 2B (Playwright via Apify India Proxy): scraping {len(remaining_for_apify_pw)} "
+                    f"remaining URLs ({', '.join(r['portal_name'] for r in remaining_for_apify_pw)})..."
+                )
+                still_failed = []
+                pw_proxy_sem = asyncio.Semaphore(4)
+                async with async_playwright() as p2:
+                    browser2 = await p2.chromium.launch(
+                        headless=True,
+                        args=["--disable-blink-features=AutomationControlled"],
+                    )
+                    try:
+                        context2 = await browser2.new_context(
+                            ignore_https_errors=True,
+                            viewport={"width": 1366, "height": 900},
+                            locale="en-IN",
+                            user_agent=BROWSER_UA,
+                            proxy={
+                                "server": "http://proxy.apify.com:8000",
+                                "username": "groups-RESIDENTIAL,country-IN",
+                                "password": proxy_password,
+                            },
+                            extra_http_headers={
+                                "Accept-Language": "en-IN,en-US;q=0.9,en;q=0.8",
+                                "Upgrade-Insecure-Requests": "1",
+                            },
+                        )
+                        await context2.add_init_script(
+                            "Object.defineProperty(navigator, 'webdriver', {get: () => undefined});"
+                        )
+
+                        async def _try_proxy_pw(r):
+                            async with pw_proxy_sem:
+                                try:
+                                    return await asyncio.wait_for(
+                                        fetch_single_url_playwright(context2, r["url"], 35000),
+                                        timeout=55,
+                                    )
+                                except asyncio.TimeoutError:
+                                    return None, None, "Playwright via Apify India proxy timed out after 55s"
+                                except Exception as exc:
+                                    return None, None, f"Playwright proxy error: {type(exc).__name__}"
+
+                        pw_proxy_res = await asyncio.gather(
+                            *[_try_proxy_pw(r) for r in remaining_for_apify_pw]
+                        )
+                        pw_recovered = 0
+                        for r, (filtered, shot_bytes, pw_err) in zip(remaining_for_apify_pw, pw_proxy_res):
+                            if filtered:
+                                r["filtered"] = filtered
+                                r["shot_bytes"] = shot_bytes
+                                r["method"] = "APIFY"
+                                r["error"] = None
+                                pw_recovered += 1
+                            else:
+                                r["apify_error"] = f"IN-HTTP: {r.get('apify_http_error')} | IN-PW: {pw_err}"
+                                still_failed.append(r)
+                        log(
+                            f"Phase 2B (Playwright via Apify India Proxy) recovered "
+                            f"{pw_recovered}/{len(remaining_for_apify_pw)} URLs."
+                        )
+                    finally:
+                        try:
+                            await browser2.close()
+                        except Exception:
+                            pass
+                remaining_for_apify_pw = []  # Already handled via Apify India proxy directly!
+        else:
+            log(f"Direct Apify proxy password unavailable ({proxy_err}); falling back to batched Apify Actor...")
+            remaining_for_apify_pw = failed_direct
+
+    # -----------------------------------------------------------------------
+    # Phase 2C (Backup): Batched Apify Playwright Actor (only if proxy password wasn't available)
+    # -----------------------------------------------------------------------
+    if remaining_for_apify_pw:
+        eligible = remaining_for_apify_pw[:max_apify_urls]
+        overflow = remaining_for_apify_pw[max_apify_urls:]
         for r in overflow:
             r["apify_error"] = f"Apify skipped (per-run URL cap {max_apify_urls} reached)"
 
@@ -949,7 +1129,7 @@ async def run_monitor():
             apify_runs_used += 1
             apify_urls_attempted += len(batch)
             log(
-                f"Phase 2 (Apify India Proxy) batch {apify_runs_used}: "
+                f"Phase 2C (Apify Actor) batch {apify_runs_used}: "
                 f"scraping {len(batch)} blocked URLs ({', '.join(r['portal_name'] for r in batch)})..."
             )
             batch_entries = [
