@@ -53,6 +53,8 @@ jobs:
           SENDER_APP_PASSWORD: ${{ secrets.SENDER_APP_PASSWORD }}
           RECEIVER_EMAIL: ${{ secrets.RECEIVER_EMAIL }}
           APIFY_API_TOKEN: ${{ secrets.APIFY_API_TOKEN }}
+          QUEST_ADMIN_WEBHOOK_URL: ${{ secrets.QUEST_ADMIN_WEBHOOK_URL }}
+          QUEST_ADMIN_WEBHOOK_SECRET: ${{ secrets.QUEST_ADMIN_WEBHOOK_SECRET }}
           TEST_EMAIL_ONLY: ${{ inputs.test_email_only == true }}
           FORCE_TEST_EMAIL: ${{ inputs.force_test_email == true }}
         run: python -u monitor.py
