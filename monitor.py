@@ -341,18 +341,30 @@ def send_email(subject, body, attachments=None, max_total_bytes=18 * 1024 * 1024
         f"attachments={len(valid_attachments)}, app_password_len={len(password)}"
     )
 
+    def _smtp_auth(smtp, initial_response_ok=True):
+        """Authenticate cleanly using AUTH PLAIN directly so Gmail's 535 error isn't masked by smtplib's AUTH LOGIN retry on a closed socket."""
+        advertised = smtp.esmtp_features.get("auth", "").upper().split()
+        if "PLAIN" in advertised:
+            smtp.auth(
+                "PLAIN",
+                lambda challenge=None: f"\0{sender}\0{password}",
+                initial_response_ok=initial_response_ok,
+            )
+        else:
+            smtp.login(sender, password, initial_response_ok=initial_response_ok)
+
     def _deliver(use_starttls=False, initial_response_ok=True):
         if not use_starttls:
             with smtplib.SMTP_SSL("smtp.gmail.com", 465, timeout=30) as smtp:
                 smtp.ehlo()
-                smtp.login(sender, password, initial_response_ok=initial_response_ok)
+                _smtp_auth(smtp, initial_response_ok=initial_response_ok)
                 smtp.send_message(msg, from_addr=sender, to_addrs=receivers)
         else:
             with smtplib.SMTP("smtp.gmail.com", 587, timeout=30) as smtp:
                 smtp.ehlo()
                 smtp.starttls()
                 smtp.ehlo()
-                smtp.login(sender, password, initial_response_ok=initial_response_ok)
+                _smtp_auth(smtp, initial_response_ok=initial_response_ok)
                 smtp.send_message(msg, from_addr=sender, to_addrs=receivers)
 
     attempts = [
