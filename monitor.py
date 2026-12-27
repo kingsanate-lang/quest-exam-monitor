@@ -611,7 +611,122 @@ async def fetch_single_url_playwright(context, url, timeout_ms):
 
 
 # ---------------------------------------------------------------------------
-# Tier 3: Batched Apify India Residential Proxy Fallback
+# Tier 3A: Fast Batched Apify Cheerio Scraper (Pure HTTP + Indian Residential Proxy)
+# ---------------------------------------------------------------------------
+APIFY_CHEERIO_PAGE_FUNCTION = """
+async function pageFunction(context) {
+    const { $, request } = context;
+    const links = [];
+    if ($) {
+        $('a[href]').each((_, el) => {
+            links.push({
+                text: ($(el).text() || '').replace(/\\s+/g, ' ').trim(),
+                href: $(el).attr('href') || '',
+            });
+        });
+    }
+    return {
+        origUrl: (request.userData && request.userData.origUrl) || request.url,
+        portalName: (request.userData && request.userData.portalName) || '',
+        url: request.loadedUrl || request.url,
+        links,
+    };
+}
+"""
+
+
+def fetch_batch_via_apify_cheerio(url_entries):
+    """
+    Fast pure-HTTP scrape of all blocked URLs in ONE Apify Cheerio Scraper run via Indian Residential Proxy.
+    Avoids headless Chromium fingerprint (fixes Goa 403) and runs ~10x faster/cheaper than Playwright.
+    """
+    token = re.sub(r"\s+", "", os.environ.get("APIFY_API_TOKEN", ""))
+    if not token:
+        return {}, "Apify fallback skipped (APIFY_API_TOKEN secret is empty)", True
+
+    endpoint = (
+        "https://api.apify.com/v2/acts/apify~cheerio-scraper/"
+        "run-sync-get-dataset-items?timeout=150"
+    )
+    start_urls = [
+        {
+            "url": entry["orig_url"],
+            "userData": {
+                "origUrl": entry["orig_url"],
+                "portalName": entry["portal_name"],
+            },
+        }
+        for entry in url_entries
+    ]
+    payload = {
+        "startUrls": start_urls,
+        "maxRequestsPerCrawl": len(start_urls),
+        "maxConcurrency": min(10, max(1, len(start_urls))),
+        "maxRequestRetries": 1,
+        "ignoreSslErrors": True,
+        "additionalMimeTypes": ["application/xhtml+xml"],
+        "proxyConfiguration": {
+            "useApifyProxy": True,
+            "apifyProxyGroups": ["RESIDENTIAL"],
+            "apifyProxyCountry": "IN",
+        },
+        "pageFunction": APIFY_CHEERIO_PAGE_FUNCTION,
+    }
+
+    try:
+        resp = requests.post(
+            endpoint,
+            json=payload,
+            headers={"Authorization": f"Bearer {token}"},
+            timeout=170,
+        )
+        if resp.status_code == 402:
+            return {}, "Apify monthly free credit ($5) exhausted (HTTP 402)", True
+        if resp.status_code in (401, 403):
+            return {}, f"Apify authentication/permission error (HTTP {resp.status_code})", True
+
+        items = None
+        if resp.status_code >= 400:
+            run_id_match = re.search(r"run ID:\s*([A-Za-z0-9_-]+)", resp.text or "")
+            if run_id_match:
+                timed_out_run_id = run_id_match.group(1)
+                log(f"  Apify Cheerio run timed out (run {timed_out_run_id}); recovering partial dataset...")
+                partial_resp = requests.get(
+                    f"https://api.apify.com/v2/actor-runs/{timed_out_run_id}/dataset/items",
+                    headers={"Authorization": f"Bearer {token}"},
+                    timeout=30,
+                )
+                if partial_resp.status_code == 200 and isinstance(partial_resp.json(), list):
+                    items = partial_resp.json()
+            if items is None:
+                snippet = resp.text[:200].replace("\n", " ")
+                return {}, f"Apify Cheerio error HTTP {resp.status_code}: {snippet}", False
+        else:
+            items = resp.json()
+
+        if not isinstance(items, list):
+            return {}, "Apify Cheerio returned non-list dataset", False
+
+        by_url = {}
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            orig_url = item.get("origUrl") or item.get("url")
+            if not orig_url:
+                continue
+            by_url[orig_url] = {
+                "loaded_url": item.get("url") or orig_url,
+                "raw_links": item.get("links") or [],
+                "shot_path": None,
+            }
+        return by_url, None, False
+    except Exception as exc:
+        err_msg = str(exc).replace(token, "***") if token else str(exc)
+        return {}, f"Apify Cheerio request failed: {type(exc).__name__} — {err_msg[:160]}", False
+
+
+# ---------------------------------------------------------------------------
+# Tier 3B: Batched Apify Playwright Scraper Fallback (for JS-rendered SPAs)
 # ---------------------------------------------------------------------------
 APIFY_BATCH_PAGE_FUNCTION = """
 async function pageFunction(context) {
@@ -977,146 +1092,62 @@ async def run_monitor():
     )
 
     # -----------------------------------------------------------------------
-    # Phase 2A: Direct Apify Indian Residential HTTP Proxy (Fast, Legacy-SSL, Zero Actor Compute!)
+    # Phase 2A: Fast Batched Apify Cheerio Scraper (Pure HTTP + Indian Residential Proxy)
     # -----------------------------------------------------------------------
     max_apify_runs = int(settings.get("max_apify_calls_per_run", 5))
     apify_batch_size = int(settings.get("apify_batch_size", 6))
-    max_apify_urls = int(settings.get("max_apify_urls_per_run", max_apify_runs * apify_batch_size))
+    max_apify_urls = int(settings.get("max_apify_urls_per_run", 25))
     apify_runs_used = 0
     apify_urls_attempted = 0
     apify_disabled_reason = None
 
     remaining_for_apify_pw = []
     if failed_direct:
-        proxy_password, proxy_err = await asyncio.to_thread(get_apify_proxy_password)
-        if proxy_password:
-            log(
-                f"Phase 2A (Apify India HTTP Proxy + Legacy SSL): testing {len(failed_direct)} blocked URLs "
-                "(no Docker compute cost)..."
-            )
-            proxy_sem = asyncio.Semaphore(6)
+        eligible_cheerio = failed_direct[:max_apify_urls]
+        overflow = failed_direct[max_apify_urls:]
+        for r in overflow:
+            r["apify_error"] = f"Apify skipped (per-run URL cap {max_apify_urls} reached)"
 
-            async def _try_proxy_http(idx, r):
-                async with proxy_sem:
-                    try:
-                        filtered, err = await asyncio.wait_for(
-                            asyncio.to_thread(
-                                fetch_url_via_apify_http_proxy,
-                                r["url"],
-                                proxy_password,
-                                idx + 1,
-                                25,
-                            ),
-                            timeout=60,
-                        )
-                        return filtered, err
-                    except asyncio.TimeoutError:
-                        return None, "Apify HTTP proxy timed out after 60s"
-                    except Exception as exc:
-                        return None, f"Apify HTTP proxy error: {type(exc).__name__}"
+        apify_runs_used += 1
+        apify_urls_attempted += len(eligible_cheerio)
+        log(
+            f"Phase 2A (Apify Cheerio HTTP + India Proxy): scraping {len(eligible_cheerio)} blocked URLs "
+            "in 1 fast batch..."
+        )
+        cheerio_entries = [
+            {"orig_url": r["url"], "portal_name": r["portal_name"]} for r in eligible_cheerio
+        ]
+        by_url_c, cheerio_err, is_fatal = await asyncio.to_thread(
+            fetch_batch_via_apify_cheerio, cheerio_entries
+        )
+        if is_fatal and cheerio_err:
+            apify_disabled_reason = cheerio_err
+        if cheerio_err:
+            log(f"  Apify Cheerio batch note: {cheerio_err}")
 
-            proxy_results = await asyncio.gather(
-                *[_try_proxy_http(i, r) for i, r in enumerate(failed_direct)]
-            )
-            http_proxy_ok = 0
-            for r, (filtered, err) in zip(failed_direct, proxy_results):
+        cheerio_recovered = 0
+        for r in eligible_cheerio:
+            item = by_url_c.get(r["url"])
+            if item:
+                filtered = filter_and_tag_links(item["loaded_url"], item["raw_links"])
                 if filtered:
                     r["filtered"] = filtered
                     r["method"] = "APIFY"
                     r["error"] = None
-                    http_proxy_ok += 1
-                else:
-                    r["apify_http_error"] = err
-                    remaining_for_apify_pw.append(r)
-            log(
-                f"Phase 2A (Apify India HTTP Proxy) recovered {http_proxy_ok}/{len(failed_direct)} URLs; "
-                f"{len(remaining_for_apify_pw)} need JS/Playwright over India proxy."
-            )
-
-            # Phase 2B: Local Stealth Playwright through Apify Indian Residential Proxy (handles JS SPAs like SSC!)
-            if remaining_for_apify_pw:
-                log(
-                    f"Phase 2B (Playwright via Apify India Proxy): scraping {len(remaining_for_apify_pw)} "
-                    f"remaining URLs ({', '.join(r['portal_name'] for r in remaining_for_apify_pw)})..."
-                )
-                still_failed = []
-                pw_proxy_sem = asyncio.Semaphore(4)
-                async with async_playwright() as p2:
-                    browser2 = await p2.chromium.launch(
-                        headless=True,
-                        args=["--disable-blink-features=AutomationControlled"],
-                    )
-                    try:
-                        context2 = await browser2.new_context(
-                            ignore_https_errors=True,
-                            viewport={"width": 1366, "height": 900},
-                            locale="en-IN",
-                            user_agent=BROWSER_UA,
-                            proxy={
-                                "server": "http://proxy.apify.com:8000",
-                                "username": "groups-RESIDENTIAL,country-IN",
-                                "password": proxy_password,
-                            },
-                            extra_http_headers={
-                                "Accept-Language": "en-IN,en-US;q=0.9,en;q=0.8",
-                                "Upgrade-Insecure-Requests": "1",
-                            },
-                        )
-                        await context2.add_init_script(
-                            "Object.defineProperty(navigator, 'webdriver', {get: () => undefined});"
-                        )
-
-                        async def _try_proxy_pw(r):
-                            async with pw_proxy_sem:
-                                try:
-                                    return await asyncio.wait_for(
-                                        fetch_single_url_playwright(context2, r["url"], 35000),
-                                        timeout=55,
-                                    )
-                                except asyncio.TimeoutError:
-                                    return None, None, "Playwright via Apify India proxy timed out after 55s"
-                                except Exception as exc:
-                                    return None, None, f"Playwright proxy error: {type(exc).__name__}"
-
-                        pw_proxy_res = await asyncio.gather(
-                            *[_try_proxy_pw(r) for r in remaining_for_apify_pw]
-                        )
-                        pw_recovered = 0
-                        for r, (filtered, shot_bytes, pw_err) in zip(remaining_for_apify_pw, pw_proxy_res):
-                            if filtered:
-                                r["filtered"] = filtered
-                                r["shot_bytes"] = shot_bytes
-                                r["method"] = "APIFY"
-                                r["error"] = None
-                                pw_recovered += 1
-                            else:
-                                r["apify_error"] = f"IN-HTTP: {r.get('apify_http_error')} | IN-PW: {pw_err}"
-                                still_failed.append(r)
-                        log(
-                            f"Phase 2B (Playwright via Apify India Proxy) recovered "
-                            f"{pw_recovered}/{len(remaining_for_apify_pw)} URLs."
-                        )
-                    finally:
-                        try:
-                            await browser2.close()
-                        except Exception:
-                            pass
-                remaining_for_apify_pw = []  # Already handled via Apify India proxy directly!
-        else:
-            log(f"Direct Apify proxy password unavailable ({proxy_err}); falling back to batched Apify Actor...")
-            remaining_for_apify_pw = failed_direct
+                    cheerio_recovered += 1
+                    continue
+            remaining_for_apify_pw.append(r)
+        log(
+            f"Phase 2A (Apify Cheerio HTTP + India Proxy) recovered {cheerio_recovered}/{len(eligible_cheerio)} URLs; "
+            f"{len(remaining_for_apify_pw)} need Apify Playwright fallback."
+        )
 
     # -----------------------------------------------------------------------
-    # Phase 2C (Backup): Batched Apify Playwright Actor (only if proxy password wasn't available)
+    # Phase 2B: Batched Apify Playwright Scraper (ONLY for JS SPAs & leftovers)
     # -----------------------------------------------------------------------
     if remaining_for_apify_pw:
-        eligible = remaining_for_apify_pw[:max_apify_urls]
-        overflow = remaining_for_apify_pw[max_apify_urls:]
-        for r in overflow:
-            r["apify_error"] = f"Apify skipped (per-run URL cap {max_apify_urls} reached)"
-
-        for batch_start in range(0, len(eligible), apify_batch_size):
-            batch = eligible[batch_start : batch_start + apify_batch_size]
+        for batch_start in range(0, len(remaining_for_apify_pw), apify_batch_size):
+            batch = remaining_for_apify_pw[batch_start : batch_start + apify_batch_size]
             if apify_disabled_reason:
                 for r in batch:
                     r["apify_error"] = apify_disabled_reason
@@ -1127,10 +1158,9 @@ async def run_monitor():
                 continue
 
             apify_runs_used += 1
-            apify_urls_attempted += len(batch)
             log(
-                f"Phase 2C (Apify Actor) batch {apify_runs_used}: "
-                f"scraping {len(batch)} blocked URLs ({', '.join(r['portal_name'] for r in batch)})..."
+                f"Phase 2B (Apify Playwright + India Proxy) batch {apify_runs_used}: "
+                f"scraping {len(batch)} remaining URLs ({', '.join(r['portal_name'] for r in batch)})..."
             )
             batch_entries = [
                 {"orig_url": r["url"], "portal_name": r["portal_name"]} for r in batch
@@ -1141,7 +1171,7 @@ async def run_monitor():
             if is_fatal and batch_err:
                 apify_disabled_reason = batch_err
             if batch_err:
-                log(f"  Apify batch {apify_runs_used} error: {batch_err}")
+                log(f"  Apify Playwright batch {apify_runs_used} error: {batch_err}")
                 for r in batch:
                     r["apify_error"] = batch_err
                 continue
@@ -1150,7 +1180,7 @@ async def run_monitor():
             for r in batch:
                 item = by_url.get(r["url"])
                 if not item:
-                    r["apify_error"] = "Apify India proxy could not load page (timeout/blocked/down)"
+                    r["apify_error"] = "Apify India proxy (Cheerio + Playwright) could not load page"
                     continue
                 filtered = filter_and_tag_links(item["loaded_url"], item["raw_links"])
                 if filtered:
@@ -1161,7 +1191,7 @@ async def run_monitor():
                     batch_recovered += 1
                 else:
                     r["apify_error"] = "Apify loaded page but found 0 matching exam notices"
-            log(f"  Apify batch {apify_runs_used} recovered {batch_recovered}/{len(batch)} URLs.")
+            log(f"  Apify Playwright batch {apify_runs_used} recovered {batch_recovered}/{len(batch)} URLs.")
 
     # -----------------------------------------------------------------------
     # Phase 3: Aggregate per Portal, Baseline Newly Unlocked Portals, Download PDFs
