@@ -604,7 +604,7 @@ def fetch_batch_via_apify(url_entries):
 
     endpoint = (
         "https://api.apify.com/v2/acts/apify~playwright-scraper/"
-        "run-sync-get-dataset-items?timeout=240"
+        "run-sync-get-dataset-items?timeout=180"
     )
     start_urls = [
         {
@@ -619,10 +619,10 @@ def fetch_batch_via_apify(url_entries):
     payload = {
         "startUrls": start_urls,
         "maxRequestsPerCrawl": len(start_urls),
-        "maxConcurrency": min(5, max(1, len(start_urls))),
-        "maxRequestRetries": 1,
-        "navigationTimeoutSecs": 35,
-        "requestHandlerTimeoutSecs": 50,
+        "maxConcurrency": min(6, max(1, len(start_urls))),
+        "maxRequestRetries": 0,
+        "navigationTimeoutSecs": 25,
+        "requestHandlerTimeoutSecs": 35,
         "ignoreSslErrors": True,
         "launcher": "chromium",
         "useChrome": False,
@@ -648,17 +648,33 @@ def fetch_batch_via_apify(url_entries):
             endpoint,
             json=payload,
             headers={"Authorization": f"Bearer {token}"},
-            timeout=260,
+            timeout=200,
         )
         if resp.status_code == 402:
             return {}, "Apify monthly free credit ($5) exhausted (HTTP 402)", True
         if resp.status_code in (401, 403):
             return {}, f"Apify authentication/permission error (HTTP {resp.status_code})", True
-        if resp.status_code >= 400:
-            snippet = resp.text[:200].replace("\n", " ")
-            return {}, f"Apify API error HTTP {resp.status_code}: {snippet}", False
 
-        items = resp.json()
+        items = None
+        if resp.status_code >= 400:
+            # If the batch timed out on 1 slow URL, recover all already-completed items from the run's dataset!
+            run_id_match = re.search(r"run ID:\s*([A-Za-z0-9_-]+)", resp.text or "")
+            if run_id_match:
+                timed_out_run_id = run_id_match.group(1)
+                log(f"  Apify batch timed out (run {timed_out_run_id}); fetching partial dataset items...")
+                partial_resp = requests.get(
+                    f"https://api.apify.com/v2/actor-runs/{timed_out_run_id}/dataset/items",
+                    headers={"Authorization": f"Bearer {token}"},
+                    timeout=30,
+                )
+                if partial_resp.status_code == 200 and isinstance(partial_resp.json(), list):
+                    items = partial_resp.json()
+            if items is None:
+                snippet = resp.text[:200].replace("\n", " ")
+                return {}, f"Apify API error HTTP {resp.status_code}: {snippet}", False
+        else:
+            items = resp.json()
+
         if not isinstance(items, list):
             return {}, "Apify returned non-list dataset", False
 
