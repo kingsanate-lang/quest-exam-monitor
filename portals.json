@@ -1,19 +1,22 @@
 {
   "settings": {
-    "max_apify_calls_per_run": 10,
+    "max_apify_calls_per_run": 3,
+    "apify_batch_size": 10,
+    "max_apify_urls_per_run": 25,
     "max_pdf_mb": 5,
     "max_total_email_attachments_mb": 18,
     "max_new_items_per_portal_per_run": 15,
-    "direct_timeout_ms": 45000,
-    "concurrency": 4
+    "direct_http_timeout_sec": 15,
+    "direct_timeout_ms": 25000,
+    "portal_timeout_sec": 90,
+    "concurrency": 6
   },
   "groups": {
     "Central & Banking": [
       {
         "name": "UPSC",
         "urls": [
-          "https://upsc.gov.in/",
-          "https://upsc.gov.in/whats-new"
+          "https://www.upsc.gov.in/whats-new"
         ]
       },
       {
@@ -53,7 +56,8 @@
         "urls": [
           "https://mpsc.meghalaya.gov.in/",
           "https://mpsc.meghalaya.gov.in/advertisements.html",
-          "https://mpsc.meghalaya.gov.in/results.html"
+          "https://mpsc.meghalaya.gov.in/result_screening.html",
+          "https://mpsc.meghalaya.gov.in/result_interview.html"
         ]
       },
       {
@@ -103,7 +107,7 @@
       {
         "name": "Andhra Pradesh PSC (APPSC)",
         "urls": [
-          "https://psc.ap.gov.in/"
+          "https://portal-psc.ap.gov.in/Default"
         ]
       },
       {
@@ -115,7 +119,7 @@
       {
         "name": "Chhattisgarh PSC (CGPSC)",
         "urls": [
-          "https://psc.cg.gov.in/"
+          "https://psc.cg.gov.in/Home_Welcome.php"
         ]
       },
       {
@@ -133,7 +137,7 @@
       {
         "name": "Haryana PSC (HPSC)",
         "urls": [
-          "https://hpsc.gov.in/"
+          "https://hpsc.gov.in/en-us/"
         ]
       },
       {
@@ -157,7 +161,7 @@
       {
         "name": "Karnataka PSC (KPSC)",
         "urls": [
-          "https://kpsc.kar.nic.in/"
+          "https://kpsc.karnataka.gov.in/"
         ]
       },
       {
@@ -199,13 +203,13 @@
       {
         "name": "Tamil Nadu PSC (TNPSC)",
         "urls": [
-          "https://www.tnpsc.gov.in/"
+          "https://tnpsc.gov.in/home.aspx"
         ]
       },
       {
         "name": "Telangana PSC (TGPSC)",
         "urls": [
-          "https://www.tspsc.gov.in/"
+          "https://websitenew.tgpsc.gov.in/"
         ]
       },
       {
