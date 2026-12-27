@@ -1,0 +1,231 @@
+{
+  "settings": {
+    "max_apify_calls_per_run": 10,
+    "max_pdf_mb": 5,
+    "max_total_email_attachments_mb": 18,
+    "max_new_items_per_portal_per_run": 15,
+    "direct_timeout_ms": 45000,
+    "concurrency": 4
+  },
+  "groups": {
+    "Central & Banking": [
+      {
+        "name": "UPSC",
+        "urls": [
+          "https://upsc.gov.in/",
+          "https://upsc.gov.in/whats-new"
+        ]
+      },
+      {
+        "name": "SSC",
+        "urls": [
+          "https://ssc.gov.in/"
+        ]
+      },
+      {
+        "name": "IBPS",
+        "urls": [
+          "https://www.ibps.in/"
+        ]
+      },
+      {
+        "name": "SBI Careers",
+        "urls": [
+          "https://sbi.bank.in/web/careers/current-openings"
+        ]
+      },
+      {
+        "name": "RBI Opportunities",
+        "urls": [
+          "https://opportunities.rbi.org.in/"
+        ]
+      },
+      {
+        "name": "NABARD",
+        "urls": [
+          "https://www.nabard.org/careers-notices1.aspx"
+        ]
+      }
+    ],
+    "Northeast State PSCs": [
+      {
+        "name": "Meghalaya PSC (MPSC)",
+        "urls": [
+          "https://mpsc.meghalaya.gov.in/",
+          "https://mpsc.meghalaya.gov.in/advertisements.html",
+          "https://mpsc.meghalaya.gov.in/results.html"
+        ]
+      },
+      {
+        "name": "Mizoram PSC (MPSC)",
+        "urls": [
+          "https://mpsc.mizoram.gov.in/"
+        ]
+      },
+      {
+        "name": "Assam PSC (APSC)",
+        "urls": [
+          "https://apsc.nic.in/"
+        ]
+      },
+      {
+        "name": "Arunachal Pradesh PSC (APPSC)",
+        "urls": [
+          "https://appsc.gov.in/"
+        ]
+      },
+      {
+        "name": "Manipur PSC (MPSC)",
+        "urls": [
+          "https://mpscmanipur.gov.in/"
+        ]
+      },
+      {
+        "name": "Nagaland PSC (NPSC)",
+        "urls": [
+          "https://npsc.nagaland.gov.in/"
+        ]
+      },
+      {
+        "name": "Sikkim PSC (SPSC)",
+        "urls": [
+          "https://spsc.sikkim.gov.in/"
+        ]
+      },
+      {
+        "name": "Tripura PSC (TPSC)",
+        "urls": [
+          "https://tpsc.tripura.gov.in/"
+        ]
+      }
+    ],
+    "Rest of India State PSCs": [
+      {
+        "name": "Andhra Pradesh PSC (APPSC)",
+        "urls": [
+          "https://psc.ap.gov.in/"
+        ]
+      },
+      {
+        "name": "Bihar PSC (BPSC)",
+        "urls": [
+          "https://bpsc.bihar.gov.in/"
+        ]
+      },
+      {
+        "name": "Chhattisgarh PSC (CGPSC)",
+        "urls": [
+          "https://psc.cg.gov.in/"
+        ]
+      },
+      {
+        "name": "Goa PSC (GPSC)",
+        "urls": [
+          "https://gpsc.goa.gov.in/"
+        ]
+      },
+      {
+        "name": "Gujarat PSC (GPSC)",
+        "urls": [
+          "https://gpsc.gujarat.gov.in/"
+        ]
+      },
+      {
+        "name": "Haryana PSC (HPSC)",
+        "urls": [
+          "https://hpsc.gov.in/"
+        ]
+      },
+      {
+        "name": "Himachal Pradesh PSC (HPPSC)",
+        "urls": [
+          "https://hppsc.hp.gov.in/"
+        ]
+      },
+      {
+        "name": "Jammu & Kashmir PSC (JKPSC)",
+        "urls": [
+          "https://jkpsc.nic.in/"
+        ]
+      },
+      {
+        "name": "Jharkhand PSC (JPSC)",
+        "urls": [
+          "https://www.jpsc.gov.in/"
+        ]
+      },
+      {
+        "name": "Karnataka PSC (KPSC)",
+        "urls": [
+          "https://kpsc.kar.nic.in/"
+        ]
+      },
+      {
+        "name": "Kerala PSC",
+        "urls": [
+          "https://www.keralapsc.gov.in/"
+        ]
+      },
+      {
+        "name": "Madhya Pradesh PSC (MPPSC)",
+        "urls": [
+          "https://mppsc.mp.gov.in/"
+        ]
+      },
+      {
+        "name": "Maharashtra PSC (MPSC)",
+        "urls": [
+          "https://mpsc.gov.in/"
+        ]
+      },
+      {
+        "name": "Odisha PSC (OPSC)",
+        "urls": [
+          "https://www.opsc.gov.in/"
+        ]
+      },
+      {
+        "name": "Punjab PSC (PPSC)",
+        "urls": [
+          "https://ppsc.gov.in/"
+        ]
+      },
+      {
+        "name": "Rajasthan PSC (RPSC)",
+        "urls": [
+          "https://rpsc.rajasthan.gov.in/"
+        ]
+      },
+      {
+        "name": "Tamil Nadu PSC (TNPSC)",
+        "urls": [
+          "https://www.tnpsc.gov.in/"
+        ]
+      },
+      {
+        "name": "Telangana PSC (TGPSC)",
+        "urls": [
+          "https://www.tspsc.gov.in/"
+        ]
+      },
+      {
+        "name": "Uttar Pradesh PSC (UPPSC)",
+        "urls": [
+          "https://uppsc.up.nic.in/"
+        ]
+      },
+      {
+        "name": "Uttarakhand PSC (UKPSC)",
+        "urls": [
+          "https://psc.uk.gov.in/"
+        ]
+      },
+      {
+        "name": "West Bengal PSC (WBPSC)",
+        "urls": [
+          "https://psc.wb.gov.in/"
+        ]
+      }
+    ]
+  }
+}
