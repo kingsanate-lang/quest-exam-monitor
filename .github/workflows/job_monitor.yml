@@ -6,14 +6,23 @@ on:
     - cron: "30 12 * * *"  # 6:00 PM IST (12:30 PM UTC)
   workflow_dispatch:
     inputs:
-      force_test_email:
-        description: "Send confirmation email even if 0 new updates & 0 failures"
+      test_email_only:
+        description: "Fast test (~30s): skip scraping, verify Gmail delivery & seen_jobs.json commit only"
         required: false
-        default: "false"
+        default: false
+        type: boolean
+      force_test_email:
+        description: "Full scan: send confirmation email even if 0 new updates & 0 failures"
+        required: false
+        default: false
         type: boolean
 
 permissions:
   contents: write
+
+concurrency:
+  group: quest-exam-monitor
+  cancel-in-progress: false
 
 jobs:
   monitor-exams:
@@ -21,18 +30,22 @@ jobs:
     timeout-minutes: 25
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
 
       - name: Set up Python 3.11
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v7
         with:
           python-version: "3.11"
           cache: "pip"
 
-      - name: Install Python dependencies and Playwright Chromium
-        run: |
-          pip install -r requirements.txt
-          playwright install chromium
+      - name: Install Python dependencies
+        run: pip install -r requirements.txt
+
+      - name: Install Playwright Chromium
+        if: ${{ inputs.test_email_only != true }}
+        run: playwright install chromium
 
       - name: Run Quest Exam Monitor (Direct + Apify Fallback)
         env:
@@ -40,21 +53,45 @@ jobs:
           SENDER_APP_PASSWORD: ${{ secrets.SENDER_APP_PASSWORD }}
           RECEIVER_EMAIL: ${{ secrets.RECEIVER_EMAIL }}
           APIFY_API_TOKEN: ${{ secrets.APIFY_API_TOKEN }}
-          FORCE_TEST_EMAIL: ${{ github.event.inputs.force_test_email || 'false' }}
-        run: python monitor.py
+          TEST_EMAIL_ONLY: ${{ inputs.test_email_only == true }}
+          FORCE_TEST_EMAIL: ${{ inputs.force_test_email == true }}
+        run: python -u monitor.py
 
       - name: Save updated seen_jobs.json memory
         if: always()
         run: |
-          if [ -f seen_jobs.json ]; then
-            git config user.name "Quest Exam Bot"
-            git config user.email "bot@users.noreply.github.com"
-            git add seen_jobs.json
-            if ! git diff --staged --quiet; then
-              git commit -m "Update seen exam notices [skip ci]"
-              git pull --rebase || true
-              git push
-            fi
+          set -euo pipefail
+
+          if [ ! -f seen_jobs.json ]; then
+            echo "seen_jobs.json not found — skipping commit."
+            exit 0
+          fi
+
+          if [ -z "$(git status --porcelain -- seen_jobs.json)" ]; then
+            echo "seen_jobs.json unchanged — skipping commit."
+            exit 0
+          fi
+
+          # Ensure seen_jobs.json is valid JSON before committing
+          python -c "import json; json.load(open('seen_jobs.json', encoding='utf-8'))"
+
+          # Preserve updated seen_jobs.json and cleanly sync to latest origin/main
+          # (prevents exit code 128 / rebase conflicts on re-runs or concurrent commits)
+          cp seen_jobs.json /tmp/seen_jobs_latest.json
+          git config user.name "Quest Exam Bot"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+
+          git fetch origin main
+          git checkout -f -B main origin/main
+          cp /tmp/seen_jobs_latest.json seen_jobs.json
+
+          git add seen_jobs.json
+          if git diff --cached --quiet; then
+            echo "No effective changes to seen_jobs.json against origin/main — skipping commit."
+          else
+            git commit -m "Update seen exam notices [skip ci]"
+            git push origin HEAD:main
+            echo "Successfully committed and pushed updated seen_jobs.json."
           fi
 
       - name: Email alert if GitHub Actions workflow itself fails
@@ -65,19 +102,95 @@ jobs:
           RECEIVER_EMAIL: ${{ secrets.RECEIVER_EMAIL }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
-          python -c "
-          import os, smtplib
+          python -u - <<'PY'
+          import os
+          import re
+          import smtplib
+          import sys
           from email.message import EmailMessage
-          msg = EmailMessage()
-          msg['From'] = os.environ['SENDER_EMAIL']
-          msg['To'] = os.environ['RECEIVER_EMAIL']
-          msg['Subject'] = '[WORKFLOW FAILED] Quest Exam Monitor Failed on GitHub Actions'
-          msg.set_content(
-              'Your Quest Exam Monitor workflow failed before completing.\n\n'
-              'Click below to see the exact failed step and error log:\n'
-              + os.environ['RUN_URL']
+
+          raw_sender = os.environ.get("SENDER_EMAIL", "")
+          raw_password = os.environ.get("SENDER_APP_PASSWORD", "")
+          raw_receiver = os.environ.get("RECEIVER_EMAIL", "")
+
+          sender = raw_sender.strip()
+          password = re.sub(r"\s+", "", raw_password)
+          receivers = [r.strip() for r in raw_receiver.strip().split(",") if r.strip()]
+          run_url = os.environ.get("RUN_URL", "").strip()
+
+          missing = []
+          if not sender:
+              missing.append("SENDER_EMAIL")
+          if not password:
+              missing.append("SENDER_APP_PASSWORD")
+          if not receivers:
+              missing.append("RECEIVER_EMAIL")
+
+          if missing:
+              print(f"ERROR: Cannot send failure alert — missing/empty GitHub secret(s): {', '.join(missing)}", file=sys.stderr)
+              sys.exit(1)
+
+          is_app_pwd = len(password) == 16 and password.isascii() and password.isalpha() and password.islower()
+          print(
+              f"Sending workflow failure alert via Gmail SMTP "
+              f"(sender_len={len(sender)}, trimmed={raw_sender != sender}, receivers={len(receivers)}, "
+              f"password_raw_len={len(raw_password)}->cleaned_len={len(password)}, google_app_pwd_format={is_app_pwd})."
           )
-          with smtplib.SMTP_SSL('smtp.gmail.com', 465) as s:
-              s.login(os.environ['SENDER_EMAIL'], os.environ['SENDER_APP_PASSWORD'])
-              s.send_message(msg)
-          "
+          if not is_app_pwd:
+              print(
+                  f"WARNING: Cleaned SENDER_APP_PASSWORD (len={len(password)}) does not match standard 16-lowercase-letter Google App Password format.",
+                  file=sys.stderr,
+              )
+
+          msg = EmailMessage()
+          msg["From"] = sender
+          msg["To"] = ", ".join(receivers)
+          msg["Subject"] = "[WORKFLOW FAILED] Quest Exam Monitor Failed on GitHub Actions"
+          msg.set_content(
+              "Your Quest Exam Monitor workflow failed before completing.\n\n"
+              "Click below to see the exact failed step and error log:\n"
+              f"{run_url}\n"
+          )
+
+          def deliver(use_starttls=False, initial_response_ok=True):
+              if not use_starttls:
+                  with smtplib.SMTP_SSL("smtp.gmail.com", 465, timeout=30) as smtp:
+                      smtp.ehlo()
+                      smtp.login(sender, password, initial_response_ok=initial_response_ok)
+                      smtp.send_message(msg, from_addr=sender, to_addrs=receivers)
+              else:
+                  with smtplib.SMTP("smtp.gmail.com", 587, timeout=30) as smtp:
+                      smtp.ehlo()
+                      smtp.starttls()
+                      smtp.ehlo()
+                      smtp.login(sender, password, initial_response_ok=initial_response_ok)
+                      smtp.send_message(msg, from_addr=sender, to_addrs=receivers)
+
+          attempts = [
+              ("SSL:465", False, True),
+              ("STARTTLS:587", True, True),
+              ("STARTTLS:587 (2-step AUTH)", True, False),
+          ]
+          try:
+              for idx, (label, use_tls, init_ok) in enumerate(attempts):
+                  try:
+                      deliver(use_starttls=use_tls, initial_response_ok=init_ok)
+                      print(f"Workflow failure alert email sent successfully via {label}.")
+                      break
+                  except (OSError, smtplib.SMTPConnectError, smtplib.SMTPServerDisconnected) as conn_err:
+                      if idx + 1 < len(attempts):
+                          print(f"SMTP {label} failed ({conn_err}); retrying via {attempts[idx + 1][0]}...", file=sys.stderr)
+                      else:
+                          raise
+          except smtplib.SMTPAuthenticationError as auth_err:
+              server_msg = auth_err.smtp_error.decode("utf-8", errors="replace") if isinstance(auth_err.smtp_error, bytes) else str(auth_err.smtp_error)
+              print(
+                  f"ERROR: Gmail SMTP authentication failed (code {auth_err.smtp_code}): {server_msg}\n"
+                  "Fix: Ensure 2-Step Verification is enabled on SENDER_EMAIL and regenerate a 16-character Google App Password for SENDER_APP_PASSWORD.",
+                  file=sys.stderr,
+              )
+              sys.exit(1)
+          except Exception as exc:
+              print(f"ERROR: Failed to send workflow alert email: {type(exc).__name__}: {exc}", file=sys.stderr)
+              sys.exit(1)
+          PY
