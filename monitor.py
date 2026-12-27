@@ -1,9 +1,11 @@
 import asyncio
 import base64
+import html as html_lib
 import json
 import os
 import re
 import smtplib
+import ssl
 import sys
 import traceback
 from datetime import datetime, timedelta, timezone
@@ -12,6 +14,7 @@ from pathlib import Path
 from urllib.parse import urljoin
 
 import requests
+from requests.adapters import HTTPAdapter
 
 # ---------------------------------------------------------------------------
 # Paths & Timezone
@@ -22,6 +25,20 @@ ATTACH_DIR = Path("attachments")
 ATTACH_DIR.mkdir(exist_ok=True)
 IST = timezone(timedelta(hours=5, minutes=30))
 META_KEY = "_meta"
+
+BROWSER_UA = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+    "AppleWebKit/537.36 (KHTML, like Gecko) "
+    "Chrome/131.0.0.0 Safari/537.36"
+)
+
+BROWSER_HEADERS = {
+    "User-Agent": BROWSER_UA,
+    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
+    "Accept-Language": "en-IN,en-US;q=0.9,en;q=0.8",
+    "Upgrade-Insecure-Requests": "1",
+    "Cache-Control": "no-cache",
+}
 
 # ---------------------------------------------------------------------------
 # Keyword & Tag Classification (Covers EVERY Exam Update Type)
@@ -102,6 +119,35 @@ class EmailSendError(RuntimeError):
     """Raised when Gmail SMTP configuration or delivery fails."""
 
 
+class LegacySSLAdapter(HTTPAdapter):
+    """Allows legacy TLS renegotiation & older ciphers used by Indian .gov.in / .nic.in servers on OpenSSL 3."""
+
+    def init_poolmanager(self, connections, maxsize, block=False, **pool_kwargs):
+        ctx = ssl.create_default_context()
+        ctx.check_hostname = False
+        ctx.verify_mode = ssl.CERT_NONE
+        ctx.options |= getattr(ssl, "OP_LEGACY_SERVER_CONNECT", 0x4)
+        try:
+            ctx.set_ciphers("DEFAULT:@SECLEVEL=1")
+        except ssl.SSLError:
+            pass
+        pool_kwargs["ssl_context"] = ctx
+        return super().init_poolmanager(connections, maxsize, block=block, **pool_kwargs)
+
+    def cert_verify(self, conn, url, verify, cert):
+        # SSL verification is intentionally disabled on ctx for Indian govt self-signed/legacy certs
+        return
+
+
+def build_legacy_session():
+    session = requests.Session()
+    adapter = LegacySSLAdapter(pool_connections=16, pool_maxsize=16)
+    session.mount("https://", adapter)
+    session.mount("http://", adapter)
+    session.headers.update(BROWSER_HEADERS)
+    return session
+
+
 def log(msg):
     now = datetime.now(IST).strftime("%H:%M:%S IST")
     print(f"[{now}] {msg}", flush=True)
@@ -157,6 +203,21 @@ def classify_notice(title, url):
     return None
 
 
+def extract_links_from_html(html_text):
+    """Extract <a href> text and URLs cleanly from raw HTML."""
+    links = []
+    for match in re.finditer(
+        r'<a\b[^>]*href=["\']([^"\']+)["\'][^>]*>(.*?)</a>',
+        html_text or "",
+        re.I | re.S,
+    ):
+        href = html_lib.unescape(match.group(1)).strip()
+        raw_inner = re.sub(r"<[^>]+>", " ", match.group(2))
+        text = re.sub(r"\s+", " ", html_lib.unescape(raw_inner)).strip()
+        links.append({"text": text, "href": href})
+    return links
+
+
 def filter_and_tag_links(base_url, raw_links):
     """Extract genuine exam update links and discard navigation boilerplate."""
     results = []
@@ -204,18 +265,8 @@ def filter_and_tag_links(base_url, raw_links):
 def download_pdf(url, name_hint, max_pdf_bytes):
     """Download an official PDF if it is directly accessible and within size limits."""
     try:
-        resp = requests.get(
-            url,
-            timeout=30,
-            verify=False,
-            headers={
-                "User-Agent": (
-                    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-                    "AppleWebKit/537.36 (KHTML, like Gecko) "
-                    "Chrome/128.0.0.0 Safari/537.36"
-                )
-            },
-        )
+        session = build_legacy_session()
+        resp = session.get(url, timeout=25, verify=False)
         ctype = resp.headers.get("Content-Type", "").lower()
         is_pdf = "pdf" in ctype or url.lower().split("?")[0].endswith(".pdf")
         if resp.status_code == 200 and is_pdf and len(resp.content) > 512:
@@ -230,6 +281,9 @@ def download_pdf(url, name_hint, max_pdf_bytes):
     return None, None
 
 
+# ---------------------------------------------------------------------------
+# Gmail SMTP Delivery
+# ---------------------------------------------------------------------------
 def get_smtp_credentials():
     """Read, sanitize, and validate Gmail SMTP environment variables without leaking secrets."""
     raw_sender = os.environ.get("SENDER_EMAIL", "")
@@ -237,7 +291,6 @@ def get_smtp_credentials():
     raw_receiver = os.environ.get("RECEIVER_EMAIL", "")
 
     sender = raw_sender.strip()
-    # Remove all spaces, tabs, CR/LF, and non-breaking spaces from Gmail App Password
     password = re.sub(r"\s+", "", raw_password)
     receivers = [addr.strip() for addr in raw_receiver.strip().split(",") if addr.strip()]
 
@@ -262,7 +315,9 @@ def get_smtp_credentials():
     if invalid_receivers:
         raise EmailSendError(f"RECEIVER_EMAIL contains invalid address(es) at position(s): {invalid_receivers}")
 
-    is_google_app_pwd_shape = len(password) == 16 and password.isascii() and password.isalpha() and password.islower()
+    is_google_app_pwd_shape = (
+        len(password) == 16 and password.isascii() and password.isalpha() and password.islower()
+    )
     log(
         "SMTP credential check: "
         f"sender_len={len(sender)} (trimmed={raw_sender != sender}), "
@@ -273,7 +328,7 @@ def get_smtp_credentials():
     if not is_google_app_pwd_shape:
         log(
             f"WARNING: Cleaned SENDER_APP_PASSWORD (len={len(password)}) does not match standard "
-            "16-lowercase-letter Google App Password format. Make sure it is a Google App Password, not a regular password."
+            "16-lowercase-letter Google App Password format."
         )
 
     return sender, password, receivers
@@ -281,12 +336,9 @@ def get_smtp_credentials():
 
 def send_email(subject, body, attachments=None, max_total_bytes=18 * 1024 * 1024):
     sender, password, receivers = get_smtp_credentials()
-
-    # Sanitize subject header against stray newlines
     clean_subject = re.sub(r"[\r\n]+", " ", subject).strip()
 
-    # Pre-validate attachments BEFORE setting body/adding attachments
-    # (EmailMessage.set_content MUST be called BEFORE add_attachment!)
+    # Pre-validate attachments BEFORE set_content() (set_content MUST come before add_attachment!)
     valid_attachments = []
     skipped_notes = []
     total_size = 0
@@ -342,7 +394,7 @@ def send_email(subject, body, attachments=None, max_total_bytes=18 * 1024 * 1024
     )
 
     def _smtp_auth(smtp, initial_response_ok=True):
-        """Authenticate cleanly using AUTH PLAIN directly so Gmail's 535 error isn't masked by smtplib's AUTH LOGIN retry on a closed socket."""
+        """Authenticate using AUTH PLAIN directly so Gmail's 535 error isn't masked by smtplib's AUTH LOGIN retry."""
         advertised = smtp.esmtp_features.get("auth", "").upper().split()
         if "PLAIN" in advertised:
             smtp.auth(
@@ -372,15 +424,15 @@ def send_email(subject, body, attachments=None, max_total_bytes=18 * 1024 * 1024
         ("STARTTLS:587", True, True),
         ("STARTTLS:587 (2-step AUTH)", True, False),
     ]
-    last_conn_err = None
     try:
         for idx, (label, use_starttls, init_ok) in enumerate(attempts):
             try:
                 _deliver(use_starttls=use_starttls, initial_response_ok=init_ok)
                 log(f"Email sent successfully via {label}: {clean_subject!r}")
                 return
+            except smtplib.SMTPAuthenticationError:
+                raise
             except (OSError, smtplib.SMTPConnectError, smtplib.SMTPServerDisconnected) as conn_err:
-                last_conn_err = conn_err
                 if idx + 1 < len(attempts):
                     next_label = attempts[idx + 1][0]
                     log(f"SMTP {label} failed ({type(conn_err).__name__}: {conn_err}); retrying via {next_label}...")
@@ -395,15 +447,8 @@ def send_email(subject, body, attachments=None, max_total_bytes=18 * 1024 * 1024
         raise EmailSendError(
             f"Gmail SMTP authentication failed (code {auth_err.smtp_code}): {server_msg}. "
             "Verify SENDER_EMAIL matches the Gmail account with 2-Step Verification enabled, "
-            "and SENDER_APP_PASSWORD is a valid 16-character Google App Password (not your regular password)."
+            "and SENDER_APP_PASSWORD is a valid 16-character Google App Password."
         ) from auth_err
-    except smtplib.SMTPServerDisconnected as disc_err:
-        raise EmailSendError(
-            f"Gmail SMTP disconnected during authentication across all modes ({disc_err}). "
-            "Common causes: (1) SENDER_APP_PASSWORD is not a valid 16-letter Google App Password or was revoked, "
-            "(2) SENDER_EMAIL does not match the Google account that generated the App Password, or "
-            "(3) 2-Step Verification is disabled on the sender Gmail account."
-        ) from disc_err
     except smtplib.SMTPException as smtp_err:
         raise EmailSendError(f"Gmail SMTP error ({type(smtp_err).__name__}): {smtp_err}") from smtp_err
     except Exception as exc:
@@ -411,29 +456,135 @@ def send_email(subject, body, attachments=None, max_total_bytes=18 * 1024 * 1024
 
 
 # ---------------------------------------------------------------------------
-# Apify Fallback (Runs ONLY when GitHub Direct Check Fails / Gets Blocked)
+# Tier 1: Fast Direct HTTP Fetch (Legacy SSL enabled for OpenSSL 3)
 # ---------------------------------------------------------------------------
-APIFY_PAGE_FUNCTION = """
+def fetch_single_url_http(url, timeout_sec=15):
+    """Fast direct HTTP fetch supporting legacy TLS servers (HPPSC, MPPSC, WBPSC, etc.)."""
+    try:
+        session = build_legacy_session()
+        resp = session.get(url, timeout=timeout_sec, verify=False, allow_redirects=True)
+        if resp.status_code >= 400:
+            return None, f"HTTP {resp.status_code}"
+        final_url = resp.url or url
+        html_text = resp.text or ""
+        raw_links = extract_links_from_html(html_text)
+        filtered = filter_and_tag_links(final_url, raw_links)
+        if filtered:
+            return filtered, None
+
+        # If main page has an iframe (e.g. CGPSC-style layout), check up to 2 child iframes
+        iframe_srcs = re.findall(r'<iframe\b[^>]*src=["\']([^"\']+)["\']', html_text, re.I)
+        for src in iframe_srcs[:2]:
+            iframe_url = urljoin(final_url, src)
+            try:
+                ir = session.get(iframe_url, timeout=min(timeout_sec, 10), verify=False)
+                if ir.status_code == 200:
+                    sub_links = extract_links_from_html(ir.text or "")
+                    sub_filtered = filter_and_tag_links(ir.url or iframe_url, sub_links)
+                    if sub_filtered:
+                        return sub_filtered, None
+            except Exception:
+                continue
+
+        return None, f"HTTP {resp.status_code} but 0 matching exam notices in static HTML"
+    except Exception as exc:
+        return None, f"HTTP {type(exc).__name__} — {str(exc)[:140]}"
+
+
+# ---------------------------------------------------------------------------
+# Tier 2: Stealth Playwright Direct Fetch (for JS/SPA & WAF portals)
+# ---------------------------------------------------------------------------
+async def fetch_single_url_playwright(context, url, timeout_ms):
+    page = None
+    try:
+        page = await context.new_page()
+
+        async def _route_filter(route):
+            try:
+                if route.request.resource_type in ("media", "font"):
+                    await route.abort()
+                else:
+                    await route.continue_()
+            except Exception:
+                pass
+
+        await page.route("**/*", _route_filter)
+        response = await page.goto(url, wait_until="domcontentloaded", timeout=timeout_ms)
+        await page.wait_for_timeout(3000)
+
+        if response is None:
+            return None, None, "No HTTP response"
+        if response.status >= 400:
+            return None, None, f"HTTP {response.status}"
+
+        # Extract links across main frame AND all child iframes
+        raw_links = []
+        for frame in page.frames:
+            try:
+                flinks = await frame.eval_on_selector_all(
+                    "a[href]",
+                    "els => els.map(e => ({text: (e.innerText || e.textContent || '').trim(), href: e.getAttribute('href') || ''}))",
+                )
+                raw_links.extend(flinks or [])
+            except Exception:
+                continue
+
+        final_url = page.url or url
+        filtered = filter_and_tag_links(final_url, raw_links)
+        if not filtered:
+            return None, None, f"Page loaded (HTTP {response.status}) but 0 matching exam notices found"
+
+        shot_bytes = None
+        try:
+            shot_bytes = await page.screenshot(
+                type="jpeg", quality=65, full_page=False, timeout=12000
+            )
+        except Exception:
+            pass
+
+        return filtered, shot_bytes, None
+    except Exception as exc:
+        return None, None, f"{type(exc).__name__} — {str(exc)[:160]}"
+    finally:
+        if page is not None:
+            try:
+                await page.close()
+            except Exception:
+                pass
+
+
+# ---------------------------------------------------------------------------
+# Tier 3: Batched Apify India Residential Proxy Fallback
+# ---------------------------------------------------------------------------
+APIFY_BATCH_PAGE_FUNCTION = """
 async function pageFunction(context) {
     const { page, request } = context;
     await page.waitForTimeout(3500);
 
-    const links = await page.$$eval('a[href]', (els) =>
-        els.map((e) => ({
-            text: (e.innerText || e.textContent || '').trim(),
-            href: e.getAttribute('href') || '',
-        }))
-    );
+    let links = [];
+    for (const frame of page.frames()) {
+        try {
+            const frameLinks = await frame.$$eval('a[href]', (els) =>
+                els.map((e) => ({
+                    text: (e.innerText || e.textContent || '').trim(),
+                    href: e.getAttribute('href') || '',
+                }))
+            );
+            links = links.concat(frameLinks);
+        } catch (e) {}
+    }
 
     let screenshotBase64 = null;
     try {
-        const buf = await page.screenshot({ type: 'jpeg', quality: 55, fullPage: false });
+        const buf = await page.screenshot({ type: 'jpeg', quality: 55, fullPage: false, timeout: 12000 });
         screenshotBase64 = buf.toString('base64');
     } catch (e) {}
 
     return {
+        origUrl: (request.userData && request.userData.origUrl) || request.url,
+        portalName: (request.userData && request.userData.portalName) || '',
         url: request.loadedUrl || request.url,
-        title: await page.title(),
+        title: await page.title().catch(() => ''),
         links,
         screenshotBase64,
     };
@@ -441,20 +592,37 @@ async function pageFunction(context) {
 """
 
 
-def fetch_via_apify(url, portal_name):
-    """Run Apify's Playwright Scraper inside Apify using an Indian Residential Proxy."""
+def fetch_batch_via_apify(url_entries):
+    """
+    Scrape a batch of blocked URLs in ONE Apify Playwright Scraper run using Indian Residential Proxy.
+    url_entries: list of dicts {"orig_url": str, "portal_name": str, "tag_id": str}
+    Returns: (results_by_orig_url, batch_error_or_None, is_fatal_account_error)
+    """
     token = re.sub(r"\s+", "", os.environ.get("APIFY_API_TOKEN", ""))
     if not token:
-        return None, None, "Apify fallback skipped (APIFY_API_TOKEN secret is empty)", True
+        return {}, "Apify fallback skipped (APIFY_API_TOKEN secret is empty)", True
 
     endpoint = (
         "https://api.apify.com/v2/acts/apify~playwright-scraper/"
-        "run-sync-get-dataset-items?timeout=120"
+        "run-sync-get-dataset-items?timeout=240"
     )
+    start_urls = [
+        {
+            "url": entry["orig_url"],
+            "userData": {
+                "origUrl": entry["orig_url"],
+                "portalName": entry["portal_name"],
+            },
+        }
+        for entry in url_entries
+    ]
     payload = {
-        "startUrls": [{"url": url}],
-        "maxRequestsPerCrawl": 1,
-        "maxConcurrency": 1,
+        "startUrls": start_urls,
+        "maxRequestsPerCrawl": len(start_urls),
+        "maxConcurrency": min(5, max(1, len(start_urls))),
+        "maxRequestRetries": 1,
+        "navigationTimeoutSecs": 35,
+        "requestHandlerTimeoutSecs": 50,
         "ignoreSslErrors": True,
         "launcher": "chromium",
         "useChrome": False,
@@ -472,7 +640,7 @@ def fetch_via_apify(url, portal_name):
             "return route.continue(); "
             "}); }]"
         ),
-        "pageFunction": APIFY_PAGE_FUNCTION,
+        "pageFunction": APIFY_BATCH_PAGE_FUNCTION,
     }
 
     try:
@@ -480,263 +648,128 @@ def fetch_via_apify(url, portal_name):
             endpoint,
             json=payload,
             headers={"Authorization": f"Bearer {token}"},
-            timeout=140,
+            timeout=260,
         )
         if resp.status_code == 402:
-            return None, None, "Apify monthly free credit ($5) exhausted (HTTP 402)", True
+            return {}, "Apify monthly free credit ($5) exhausted (HTTP 402)", True
         if resp.status_code in (401, 403):
-            return None, None, f"Apify authentication/permission error (HTTP {resp.status_code})", True
+            return {}, f"Apify authentication/permission error (HTTP {resp.status_code})", True
         if resp.status_code >= 400:
             snippet = resp.text[:200].replace("\n", " ")
-            return None, None, f"Apify API error HTTP {resp.status_code}: {snippet}", False
+            return {}, f"Apify API error HTTP {resp.status_code}: {snippet}", False
 
         items = resp.json()
-        if not items or not isinstance(items, list):
-            return None, None, "Apify returned empty dataset", False
+        if not isinstance(items, list):
+            return {}, "Apify returned non-list dataset", False
 
-        first = items[0] if isinstance(items[0], dict) else {}
-        raw_links = first.get("links") or []
-        shot_path = None
-        if first.get("screenshotBase64"):
-            try:
-                shot_path = ATTACH_DIR / safe_filename(f"{portal_name}_apify", "jpg")
-                shot_path.write_bytes(base64.b64decode(first["screenshotBase64"]))
-            except Exception:
-                shot_path = None
+        by_url = {}
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            orig_url = item.get("origUrl") or item.get("url")
+            if not orig_url:
+                continue
+            raw_links = item.get("links") or []
+            loaded_url = item.get("url") or orig_url
+            shot_path = None
+            if item.get("screenshotBase64"):
+                try:
+                    pname = item.get("portalName") or "portal"
+                    shot_path = ATTACH_DIR / safe_filename(f"{pname}_apify", "jpg")
+                    shot_path.write_bytes(base64.b64decode(item["screenshotBase64"]))
+                except Exception:
+                    shot_path = None
+            by_url[orig_url] = {
+                "loaded_url": loaded_url,
+                "raw_links": raw_links,
+                "shot_path": shot_path,
+            }
 
-        return raw_links, shot_path, None, False
+        return by_url, None, False
     except Exception as exc:
         err_msg = str(exc).replace(token, "***") if token else str(exc)
-        return None, None, f"Apify request failed: {type(exc).__name__} — {err_msg[:180]}", False
+        return {}, f"Apify batch request failed: {type(exc).__name__} — {err_msg[:180]}", False
 
 
 # ---------------------------------------------------------------------------
-# Direct Playwright Fetch on GitHub Actions
+# Direct Phase (Tier 1 HTTP -> Tier 2 Playwright) for a Single Portal URL
 # ---------------------------------------------------------------------------
-async def check_single_url_direct(context, url, timeout_ms):
-    page = None
-    try:
-        page = await context.new_page()
+async def check_url_direct_phase(semaphore, context, group_name, portal_name, url, settings):
+    http_timeout = float(settings.get("direct_http_timeout_sec", 15))
+    pw_timeout_ms = int(settings.get("direct_timeout_ms", 25000))
+    overall_timeout = float(settings.get("portal_timeout_sec", 90))
 
-        async def _route_filter(route):
-            try:
-                if route.request.resource_type in ("media", "font"):
-                    await route.abort()
-                else:
-                    await route.continue_()
-            except Exception:
-                pass
+    async def _run():
+        # Tier 1: Fast direct HTTP (handles legacy SSL like HPPSC/MPPSC/WBPSC & fast static portals)
+        filtered, http_err = await asyncio.to_thread(fetch_single_url_http, url, http_timeout)
+        if filtered:
+            return {
+                "group": group_name,
+                "portal_name": portal_name,
+                "url": url,
+                "filtered": filtered,
+                "shot_bytes": None,
+                "shot_path": None,
+                "method": "DIRECT_HTTP",
+                "error": None,
+            }
 
-        await page.route("**/*", _route_filter)
-        response = await page.goto(url, wait_until="domcontentloaded", timeout=timeout_ms)
-        await page.wait_for_timeout(3500)
+        # Tier 2: Stealth Playwright (handles JS-rendered portals & strict WAFs)
+        filtered, shot_bytes, pw_err = await fetch_single_url_playwright(context, url, pw_timeout_ms)
+        if filtered:
+            return {
+                "group": group_name,
+                "portal_name": portal_name,
+                "url": url,
+                "filtered": filtered,
+                "shot_bytes": shot_bytes,
+                "shot_path": None,
+                "method": "DIRECT_PW",
+                "error": None,
+            }
 
-        if response is None:
-            return None, None, "No HTTP response"
-        if response.status >= 400:
-            return None, None, f"HTTP {response.status}"
-
-        raw_links = await page.eval_on_selector_all(
-            "a[href]",
-            "els => els.map(e => ({text: (e.innerText || e.textContent || '').trim(), href: e.getAttribute('href') || ''}))",
-        )
-        filtered = filter_and_tag_links(url, raw_links)
-        if not filtered:
-            return None, None, f"Page loaded (HTTP {response.status}) but 0 matching exam notices found"
-
-        # Capture viewport screenshot bytes (saved only if new notices appear)
-        shot_bytes = None
-        try:
-            shot_bytes = await page.screenshot(
-                type="jpeg", quality=65, full_page=False, timeout=15000
-            )
-        except Exception:
-            pass
-
-        return filtered, shot_bytes, None
-    except Exception as exc:
-        return None, None, f"{type(exc).__name__} — {str(exc)[:180]}"
-    finally:
-        if page is not None:
-            try:
-                await page.close()
-            except Exception:
-                pass
-
-
-async def _check_portal_inner(
-    context,
-    group_name,
-    portal,
-    seen_for_portal,
-    first_run,
-    settings,
-    apify_budget,
-):
-    name = portal["name"]
-    urls = portal.get("urls", [])
-    timeout_ms = int(settings.get("direct_timeout_ms", 45000))
-    max_pdf_bytes = int(settings.get("max_pdf_mb", 5) * 1024 * 1024)
-    max_new_per_portal = int(settings.get("max_new_items_per_portal_per_run", 15))
-
-    portal_seen = set(seen_for_portal)
-    portal_new = []
-    portal_attachments = []
-    portal_failures = []
-    used_apify = False
-    any_url_succeeded = False
-
-    for idx, url in enumerate(urls):
-        filtered, shot_bytes, direct_err = await check_single_url_direct(
-            context, url, timeout_ms
-        )
-        apify_shot_path = None
-
-        if direct_err:
-            if apify_budget.get("disabled_reason"):
-                portal_failures.append(
-                    f"{name} ({url}): Direct failed [{direct_err}] | Apify skipped [{apify_budget['disabled_reason']}]"
-                )
-                continue
-
-            # Attempt Apify fallback only if budget remains
-            if apify_budget["used"] < apify_budget["max"]:
-                apify_budget["used"] += 1
-                raw_links, apify_shot_path, apify_err, fatal_apify = await asyncio.to_thread(
-                    fetch_via_apify, url, f"{name}_{idx + 1}"
-                )
-                if fatal_apify and apify_err:
-                    apify_budget["disabled_reason"] = apify_err
-
-                if not apify_err and raw_links is not None:
-                    filtered = filter_and_tag_links(url, raw_links)
-                    if filtered:
-                        used_apify = True
-                        direct_err = None
-                    else:
-                        apify_err = "Apify loaded page but found 0 matching exam notices"
-                if direct_err:
-                    portal_failures.append(
-                        f"{name} ({url}): Direct failed [{direct_err}] | Apify failed [{apify_err}]"
-                    )
-                    continue
-            else:
-                portal_failures.append(
-                    f"{name} ({url}): Direct failed [{direct_err}] | Apify skipped (per-run cap {apify_budget['max']} reached)"
-                )
-                continue
-
-        any_url_succeeded = True
-        url_new = []
-        for entry in filtered:
-            if entry["key"] not in portal_seen:
-                portal_seen.add(entry["key"])
-                url_new.append(entry)
-
-        if not first_run and url_new:
-            # Attach screenshot for this updated portal page
-            try:
-                if apify_shot_path and apify_shot_path.exists():
-                    portal_attachments.append(apify_shot_path)
-                elif shot_bytes:
-                    shot_path = ATTACH_DIR / safe_filename(f"{name}_{idx + 1}_page", "jpg")
-                    shot_path.write_bytes(shot_bytes)
-                    portal_attachments.append(shot_path)
-            except Exception as exc:
-                log(f"WARNING: Could not save screenshot for {name}: {exc}")
-
-            for entry in url_new:
-                if len(portal_new) >= max_new_per_portal:
-                    break
-                pdf_path, pdf_note = await asyncio.to_thread(
-                    download_pdf,
-                    entry["url"],
-                    f"{name}_{entry['tag']}_{entry['title'][:35]}",
-                    max_pdf_bytes,
-                )
-                if pdf_path:
-                    portal_attachments.append(pdf_path)
-                    entry["pdf_attached"] = pdf_path.name
-                elif pdf_note:
-                    entry["pdf_note"] = pdf_note
-                entry["portal"] = name
-                entry["via_apify"] = used_apify
-                portal_new.append(entry)
-
-    status = "APIFY OK" if (any_url_succeeded and used_apify) else ("DIRECT OK" if any_url_succeeded else "FAILED")
-    log(
-        f"  [{status}] {name}: total_seen={len(portal_seen)}, "
-        f"new={len(portal_new)}, failures={len(portal_failures)}"
-    )
-
-    return {
-        "group": group_name,
-        "name": name,
-        "seen": sorted(portal_seen),
-        "new_items": portal_new,
-        "attachments": portal_attachments,
-        "failures": portal_failures,
-        "used_apify": used_apify,
-        "succeeded": any_url_succeeded,
-    }
-
-
-async def check_portal(
-    semaphore,
-    context,
-    group_name,
-    portal,
-    seen_for_portal,
-    first_run,
-    settings,
-    apify_budget,
-):
-    name = portal["name"]
-    urls = portal.get("urls", [])
-    portal_timeout_sec = float(settings.get("portal_timeout_sec", 210))
+        combined_err = f"HTTP: {http_err} | PW: {pw_err}"
+        return {
+            "group": group_name,
+            "portal_name": portal_name,
+            "url": url,
+            "filtered": None,
+            "shot_bytes": None,
+            "shot_path": None,
+            "method": None,
+            "error": combined_err,
+        }
 
     async with semaphore:
         try:
-            return await asyncio.wait_for(
-                _check_portal_inner(
-                    context,
-                    group_name,
-                    portal,
-                    seen_for_portal,
-                    first_run,
-                    settings,
-                    apify_budget,
-                ),
-                timeout=portal_timeout_sec,
-            )
+            return await asyncio.wait_for(_run(), timeout=overall_timeout)
         except asyncio.TimeoutError:
-            err = f"{name} ({', '.join(urls)}): Timed out after {portal_timeout_sec}s overall portal limit"
-            log(f"  [TIMEOUT] {err}")
             return {
                 "group": group_name,
-                "name": name,
-                "seen": sorted(set(seen_for_portal)),
-                "new_items": [],
-                "attachments": [],
-                "failures": [err],
-                "used_apify": False,
-                "succeeded": False,
+                "portal_name": portal_name,
+                "url": url,
+                "filtered": None,
+                "shot_bytes": None,
+                "shot_path": None,
+                "method": None,
+                "error": f"Timed out after {overall_timeout:.0f}s direct check limit",
             }
         except Exception as exc:
-            err = f"{name}: Unexpected portal error — {type(exc).__name__}: {str(exc)[:180]}"
-            log(f"  [ERROR] {err}")
             return {
                 "group": group_name,
-                "name": name,
-                "seen": sorted(set(seen_for_portal)),
-                "new_items": [],
-                "attachments": [],
-                "failures": [err],
-                "used_apify": False,
-                "succeeded": False,
+                "portal_name": portal_name,
+                "url": url,
+                "filtered": None,
+                "shot_bytes": None,
+                "shot_path": None,
+                "method": None,
+                "error": f"Unexpected error — {type(exc).__name__}: {str(exc)[:140]}",
             }
 
 
+# ---------------------------------------------------------------------------
+# Main Orchestrator
+# ---------------------------------------------------------------------------
 async def run_monitor():
     try:
         import urllib3
@@ -758,7 +791,7 @@ async def run_monitor():
     session_label = "Morning" if now_ist.hour < 14 else "Evening"
 
     # -----------------------------------------------------------------------
-    # Fast Test Mode (~30s): skip scraping, test Gmail SMTP + seen_jobs commit
+    # Fast Test Mode (~15s): skip scraping, test Gmail SMTP + seen_jobs commit
     # -----------------------------------------------------------------------
     if test_email_only:
         log("Running in FAST TEST mode (test_email_only=true) — skipping portal scraping.")
@@ -797,87 +830,247 @@ async def run_monitor():
         return
 
     # -----------------------------------------------------------------------
-    # Full Scan Mode
+    # Full Scan Mode — Phase 1: Direct Checks (Tier 1 HTTP + Tier 2 Playwright)
     # -----------------------------------------------------------------------
     from playwright.async_api import async_playwright
 
+    url_jobs = []
+    for group_name, portal_list in groups.items():
+        for portal in portal_list:
+            for url in portal.get("urls", []):
+                url_jobs.append((group_name, portal["name"], url))
+
     total_portals = sum(len(plist) for plist in groups.values())
     log(
-        f"Starting full scan of {total_portals} portals "
+        f"Starting full scan of {total_portals} portals ({len(url_jobs)} URLs) "
         f"(first_run={first_run}, force_test_email={force_test_email})."
     )
 
-    apify_budget = {
-        "used": 0,
-        "max": int(settings.get("max_apify_calls_per_run", 10)),
-        "disabled_reason": None,
-    }
-    semaphore = asyncio.Semaphore(int(settings.get("concurrency", 4)))
-    max_total_attach_bytes = int(
-        settings.get("max_total_email_attachments_mb", 18) * 1024 * 1024
-    )
+    semaphore = asyncio.Semaphore(int(settings.get("concurrency", 6)))
+    url_results = []
 
-    all_results = []
-    portal_specs = []
     async with async_playwright() as p:
-        browser = await p.chromium.launch(headless=True)
+        browser = await p.chromium.launch(
+            headless=True,
+            args=["--disable-blink-features=AutomationControlled"],
+        )
         try:
             context = await browser.new_context(
                 ignore_https_errors=True,
                 viewport={"width": 1366, "height": 900},
-                user_agent=(
-                    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-                    "AppleWebKit/537.36 (KHTML, like Gecko) "
-                    "Chrome/128.0.0.0 Safari/537.36"
-                ),
+                locale="en-IN",
+                user_agent=BROWSER_UA,
+                extra_http_headers={
+                    "Accept-Language": "en-IN,en-US;q=0.9,en;q=0.8",
+                    "Upgrade-Insecure-Requests": "1",
+                },
+            )
+            await context.add_init_script(
+                "Object.defineProperty(navigator, 'webdriver', {get: () => undefined});"
             )
 
-            tasks = []
-            for group_name, portal_list in groups.items():
-                for portal in portal_list:
-                    portal_specs.append((group_name, portal))
-                    existing_list = seen.get(portal["name"], [])
-                    if not isinstance(existing_list, list):
-                        existing_list = []
-                    tasks.append(
-                        check_portal(
-                            semaphore,
-                            context,
-                            group_name,
-                            portal,
-                            existing_list,
-                            first_run,
-                            settings,
-                            apify_budget,
-                        )
-                    )
-
-            raw_results = await asyncio.gather(*tasks, return_exceptions=True)
-            for (group_name, portal), res in zip(portal_specs, raw_results):
+            tasks = [
+                check_url_direct_phase(semaphore, context, g, pname, u, settings)
+                for (g, pname, u) in url_jobs
+            ]
+            raw_res = await asyncio.gather(*tasks, return_exceptions=True)
+            for (g, pname, u), res in zip(url_jobs, raw_res):
                 if isinstance(res, Exception):
-                    name = portal["name"]
-                    existing_list = seen.get(name, [])
-                    err = f"{name}: Unhandled task exception — {type(res).__name__}: {str(res)[:180]}"
-                    log(f"  [ERROR] {err}")
-                    all_results.append(
+                    url_results.append(
                         {
-                            "group": group_name,
-                            "name": name,
-                            "seen": sorted(set(existing_list)) if isinstance(existing_list, list) else [],
-                            "new_items": [],
-                            "attachments": [],
-                            "failures": [err],
-                            "used_apify": False,
-                            "succeeded": False,
+                            "group": g,
+                            "portal_name": pname,
+                            "url": u,
+                            "filtered": None,
+                            "shot_bytes": None,
+                            "shot_path": None,
+                            "method": None,
+                            "error": f"Unhandled direct task exception: {type(res).__name__}: {str(res)[:140]}",
                         }
                     )
                 else:
-                    all_results.append(res)
+                    url_results.append(res)
         finally:
             try:
                 await browser.close()
             except Exception:
                 pass
+
+    direct_ok_urls = [r for r in url_results if r["filtered"]]
+    failed_direct = [r for r in url_results if not r["filtered"]]
+    log(
+        f"Phase 1 (Direct HTTP + Playwright) finished: "
+        f"{len(direct_ok_urls)}/{len(url_results)} URLs OK, {len(failed_direct)} need Apify India proxy."
+    )
+
+    # -----------------------------------------------------------------------
+    # Phase 2: Batched Apify India Residential Proxy Fallback
+    # -----------------------------------------------------------------------
+    max_apify_runs = int(settings.get("max_apify_calls_per_run", 3))
+    apify_batch_size = int(settings.get("apify_batch_size", 10))
+    max_apify_urls = int(settings.get("max_apify_urls_per_run", max_apify_runs * apify_batch_size))
+    apify_runs_used = 0
+    apify_urls_attempted = 0
+    apify_disabled_reason = None
+
+    if failed_direct:
+        eligible = failed_direct[:max_apify_urls]
+        overflow = failed_direct[max_apify_urls:]
+        for r in overflow:
+            r["apify_error"] = f"Apify skipped (per-run URL cap {max_apify_urls} reached)"
+
+        for batch_start in range(0, len(eligible), apify_batch_size):
+            batch = eligible[batch_start : batch_start + apify_batch_size]
+            if apify_disabled_reason:
+                for r in batch:
+                    r["apify_error"] = apify_disabled_reason
+                continue
+            if apify_runs_used >= max_apify_runs:
+                for r in batch:
+                    r["apify_error"] = f"Apify skipped (per-run batch cap {max_apify_runs} reached)"
+                continue
+
+            apify_runs_used += 1
+            apify_urls_attempted += len(batch)
+            log(
+                f"Phase 2 (Apify India Proxy) batch {apify_runs_used}: "
+                f"scraping {len(batch)} blocked URLs ({', '.join(r['portal_name'] for r in batch)})..."
+            )
+            batch_entries = [
+                {"orig_url": r["url"], "portal_name": r["portal_name"]} for r in batch
+            ]
+            by_url, batch_err, is_fatal = await asyncio.to_thread(
+                fetch_batch_via_apify, batch_entries
+            )
+            if is_fatal and batch_err:
+                apify_disabled_reason = batch_err
+            if batch_err:
+                log(f"  Apify batch {apify_runs_used} error: {batch_err}")
+                for r in batch:
+                    r["apify_error"] = batch_err
+                continue
+
+            batch_recovered = 0
+            for r in batch:
+                item = by_url.get(r["url"])
+                if not item:
+                    r["apify_error"] = "Apify India proxy could not load page (timeout/blocked/down)"
+                    continue
+                filtered = filter_and_tag_links(item["loaded_url"], item["raw_links"])
+                if filtered:
+                    r["filtered"] = filtered
+                    r["shot_path"] = item["shot_path"]
+                    r["method"] = "APIFY"
+                    r["error"] = None
+                    batch_recovered += 1
+                else:
+                    r["apify_error"] = "Apify loaded page but found 0 matching exam notices"
+            log(f"  Apify batch {apify_runs_used} recovered {batch_recovered}/{len(batch)} URLs.")
+
+    # -----------------------------------------------------------------------
+    # Phase 3: Aggregate per Portal, Baseline Newly Unlocked Portals, Download PDFs
+    # -----------------------------------------------------------------------
+    max_pdf_bytes = int(settings.get("max_pdf_mb", 5) * 1024 * 1024)
+    max_new_per_portal = int(settings.get("max_new_items_per_portal_per_run", 15))
+    max_total_attach_bytes = int(
+        settings.get("max_total_email_attachments_mb", 18) * 1024 * 1024
+    )
+
+    by_portal = {}
+    for r in url_results:
+        by_portal.setdefault(r["portal_name"], []).append(r)
+
+    all_results = []
+    for group_name, portal_list in groups.items():
+        for portal in portal_list:
+            name = portal["name"]
+            existing_list = seen.get(name, [])
+            if not isinstance(existing_list, list):
+                existing_list = []
+            portal_was_unseen = len(existing_list) == 0
+
+            portal_seen = set(existing_list)
+            portal_new = []
+            portal_attachments = []
+            portal_failures = []
+            used_apify = False
+            any_url_succeeded = False
+
+            for idx, r in enumerate(by_portal.get(name, [])):
+                if not r["filtered"]:
+                    apify_note = r.get("apify_error") or "Apify not attempted"
+                    portal_failures.append(
+                        f"{name} ({r['url']}): Direct failed [{r['error']}] | Apify [{apify_note}]"
+                    )
+                    continue
+
+                any_url_succeeded = True
+                if r["method"] == "APIFY":
+                    used_apify = True
+
+                url_new = []
+                for entry in r["filtered"]:
+                    if entry["key"] not in portal_seen:
+                        portal_seen.add(entry["key"])
+                        url_new.append(entry)
+
+                # Only emit new-notice alerts if this portal was already baselined previously
+                if not first_run and not portal_was_unseen and url_new:
+                    try:
+                        if r["shot_path"] and r["shot_path"].exists():
+                            portal_attachments.append(r["shot_path"])
+                        elif r["shot_bytes"]:
+                            shot_path = ATTACH_DIR / safe_filename(f"{name}_{idx + 1}_page", "jpg")
+                            shot_path.write_bytes(r["shot_bytes"])
+                            portal_attachments.append(shot_path)
+                    except Exception as exc:
+                        log(f"WARNING: Could not save screenshot for {name}: {exc}")
+
+                    for entry in url_new:
+                        if len(portal_new) >= max_new_per_portal:
+                            break
+                        pdf_path, pdf_note = await asyncio.to_thread(
+                            download_pdf,
+                            entry["url"],
+                            f"{name}_{entry['tag']}_{entry['title'][:35]}",
+                            max_pdf_bytes,
+                        )
+                        if pdf_path:
+                            portal_attachments.append(pdf_path)
+                            entry["pdf_attached"] = pdf_path.name
+                        elif pdf_note:
+                            entry["pdf_note"] = pdf_note
+                        entry["portal"] = name
+                        entry["via_apify"] = r["method"] == "APIFY"
+                        portal_new.append(entry)
+
+            newly_baselined = any_url_succeeded and portal_was_unseen and not first_run
+            status = (
+                "APIFY OK"
+                if (any_url_succeeded and used_apify)
+                else ("DIRECT OK" if any_url_succeeded else "FAILED")
+            )
+            extra_tag = " (newly baselined)" if newly_baselined else ""
+            log(
+                f"  [{status}] {name}{extra_tag}: total_seen={len(portal_seen)}, "
+                f"new={len(portal_new)}, failures={len(portal_failures)}"
+            )
+            for ferr in portal_failures:
+                log(f"      -> {ferr}")
+
+            all_results.append(
+                {
+                    "group": group_name,
+                    "name": name,
+                    "seen": sorted(portal_seen),
+                    "new_items": portal_new,
+                    "attachments": portal_attachments,
+                    "failures": portal_failures,
+                    "used_apify": used_apify,
+                    "succeeded": any_url_succeeded,
+                    "newly_baselined": newly_baselined,
+                }
+            )
 
     # Always persist updated seen memory BEFORE attempting any email delivery
     for res in all_results:
@@ -887,11 +1080,14 @@ async def run_monitor():
 
     direct_ok = [r["name"] for r in all_results if r["succeeded"] and not r["used_apify"]]
     apify_ok = [r["name"] for r in all_results if r["succeeded"] and r["used_apify"]]
+    newly_baselined_all = [r["name"] for r in all_results if r["newly_baselined"]]
     all_failures = [f for r in all_results for f in r["failures"]]
     log(
         f"Scan complete & seen_jobs.json saved: "
         f"{len(direct_ok)} Direct OK, {len(apify_ok)} Apify OK, "
-        f"{len(all_failures)} Failed URL(s), Apify calls={apify_budget['used']}/{apify_budget['max']}."
+        f"{len(newly_baselined_all)} Newly Baselined, "
+        f"{len(all_failures)} Failed URL(s), "
+        f"Apify batches={apify_runs_used}/{max_apify_runs} ({apify_urls_attempted} URLs)."
     )
 
     # 1. First-Run Setup Confirmation Email
@@ -904,7 +1100,7 @@ async def run_monitor():
             "Starting from the next scheduled run, you will receive grouped emails ONLY for brand-new exam updates (Recruitments, Admit Cards, Answer Keys, Results, Notices) or portal failures.",
             "",
             f"SUMMARY: {len(direct_ok)} Direct OK | {len(apify_ok)} Apify Fallback OK | {len(all_failures)} Failed URL(s)",
-            f"Apify Calls Used This Run: {apify_budget['used']} / {apify_budget['max']}",
+            f"Apify Batches Used This Run: {apify_runs_used} / {max_apify_runs} ({apify_urls_attempted} URLs)",
             "",
         ]
         if apify_ok:
@@ -931,8 +1127,9 @@ async def run_monitor():
         group_failures = [err for r in group_results for err in r["failures"]]
         group_attachments = [att for r in group_results for att in r["attachments"]]
         apify_used_portals = [r["name"] for r in group_results if r["used_apify"]]
+        group_baselined = [r["name"] for r in group_results if r["newly_baselined"]]
 
-        if not group_new and not group_failures:
+        if not group_new and not group_failures and not group_baselined:
             continue
 
         lines = [
@@ -943,7 +1140,6 @@ async def run_monitor():
         ]
 
         if group_new:
-            # Sort by category priority so Admit Cards, Results, and Recruitments stand out cleanly
             order = {"RECRUITMENT": 1, "ADMIT CARD": 2, "ANSWER KEY": 3, "RESULT": 4, "NOTICE": 5}
             group_new.sort(key=lambda x: (order.get(x["tag"], 9), x["portal"]))
 
@@ -961,8 +1157,17 @@ async def run_monitor():
                 lines.append(f"   Link: {item['url']}")
             lines.append("")
 
+        if group_baselined:
+            lines.append(
+                f"NEWLY ACTIVATED & BASELINED PORTALS ({len(group_baselined)}) — "
+                "Existing notices saved; future updates will trigger alerts:"
+            )
+            for pname in group_baselined:
+                lines.append(f"- {pname}")
+            lines.append("")
+
         if apify_used_portals:
-            lines.append("Portals accessed via Apify fallback: " + ", ".join(apify_used_portals))
+            lines.append("Portals accessed via Apify India proxy: " + ", ".join(apify_used_portals))
             lines.append("")
 
         if group_failures:
@@ -976,6 +1181,10 @@ async def run_monitor():
             subject = f"[QUEST {session_label}] {group_name}: {len(group_new)} Updates + {len(group_failures)} Failures"
         elif group_new:
             subject = f"[QUEST {session_label}] {group_name}: {len(group_new)} New Exam Updates"
+        elif group_baselined and not group_failures:
+            subject = f"[QUEST OK] {group_name}: {len(group_baselined)} Portal(s) Newly Activated (0 Failures)"
+        elif group_baselined and group_failures:
+            subject = f"[QUEST {session_label}] {group_name}: {len(group_baselined)} Activated, {len(group_failures)} Temporarily Unavailable"
         else:
             subject = f"[FAILED] {group_name}: {len(group_failures)} Portal(s) Failed"
 
@@ -1001,8 +1210,8 @@ async def run_monitor():
         send_email(
             f"[QUEST TEST OK] All {len(all_results)} Portals Checked — 0 New Updates",
             f"Manual test completed cleanly at {timestamp_ist}.\n"
-            f"All portals responded with 0 failures and 0 new updates since the previous run.\n"
-            f"Apify calls used: {apify_budget['used']} / {apify_budget['max']}.",
+            f"All {len(all_results)} portals responded with 0 failures and 0 new updates since the previous run.\n"
+            f"Apify batches used: {apify_runs_used} / {max_apify_runs} ({apify_urls_attempted} URLs).",
         )
 
 
