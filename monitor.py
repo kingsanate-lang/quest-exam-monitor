@@ -1148,7 +1148,43 @@ async def run_monitor():
         )
         return
 
-    # 2. Normal Twice-Daily Grouped Digest Emails (3 Clean Groups)
+    # 2. Optional push of newly detected exam notices into Quest Admin's Exam Monitor Inbox
+    all_new_items = [
+        {
+            "portal_name": item["portal"],
+            "portal_group": r["group"],
+            "title": item["title"],
+            "notice_url": item["url"],
+            "detected_at": datetime.now(IST).isoformat(),
+        }
+        for r in all_results
+        for item in r["new_items"]
+    ]
+    webhook_url = os.environ.get("QUEST_ADMIN_WEBHOOK_URL", "").strip()
+    webhook_secret = os.environ.get("QUEST_ADMIN_WEBHOOK_SECRET", "").strip()
+    if all_new_items and webhook_url and webhook_secret:
+        try:
+            resp = requests.post(
+                webhook_url,
+                json={"items": all_new_items},
+                headers={
+                    "Content-Type": "application/json",
+                    "x-exam-monitor-secret": webhook_secret,
+                },
+                timeout=20,
+            )
+            if resp.ok:
+                log(f"Synced {len(all_new_items)} new exam alert(s) to Quest Admin Inbox: {resp.text[:160]}")
+            else:
+                log(f"WARNING: Quest Admin webhook returned HTTP {resp.status_code}: {resp.text[:160]}")
+        except Exception as hook_err:
+            log(f"WARNING: Could not push alerts to Quest Admin webhook: {hook_err}")
+
+    # 3. Normal Twice-Daily Grouped Digest Emails (3 Clean Groups)
+    # Quiet rule: 1-5 slow/blocking portals alone (with 0 new updates) are logged without
+    # sending noisy [FAILED] emails. Only real updates, newly activated portals, or a
+    # major outage (>= 6 failures in one group) trigger an email.
+    OUTAGE_EMAIL_THRESHOLD = 6
     emails_sent = 0
     email_errors = []
     for group_name in groups.keys():
@@ -1159,8 +1195,14 @@ async def run_monitor():
         apify_used_portals = [r["name"] for r in group_results if r["used_apify"]]
         group_baselined = [r["name"] for r in group_results if r["newly_baselined"]]
 
-        if not group_new and not group_failures and not group_baselined:
-            continue
+        if not group_new and not group_baselined:
+            if len(group_failures) < OUTAGE_EMAIL_THRESHOLD:
+                if group_failures:
+                    log(
+                        f"Quietly skipped failure-only email for {group_name} "
+                        f"({len(group_failures)} temporarily unavailable portal(s), 0 new updates)."
+                    )
+                continue
 
         lines = [
             f"Quest {session_label} Exam Digest — {group_name}",
@@ -1201,22 +1243,20 @@ async def run_monitor():
             lines.append("")
 
         if group_failures:
-            lines.append(f"FAILED PORTAL CHECKS ({len(group_failures)}) — ACTION NEEDED:")
+            lines.append(
+                f"Temporarily Unavailable Portals ({len(group_failures)}) — will retry automatically next run:"
+            )
             lines.append("-" * 55)
             for err in group_failures:
                 lines.append(f"- {err}")
             lines.append("")
 
-        if group_new and group_failures:
-            subject = f"[QUEST {session_label}] {group_name}: {len(group_new)} Updates + {len(group_failures)} Failures"
-        elif group_new:
+        if group_new:
             subject = f"[QUEST {session_label}] {group_name}: {len(group_new)} New Exam Updates"
-        elif group_baselined and not group_failures:
-            subject = f"[QUEST OK] {group_name}: {len(group_baselined)} Portal(s) Newly Activated (0 Failures)"
-        elif group_baselined and group_failures:
-            subject = f"[QUEST {session_label}] {group_name}: {len(group_baselined)} Activated, {len(group_failures)} Temporarily Unavailable"
+        elif group_baselined:
+            subject = f"[QUEST OK] {group_name}: {len(group_baselined)} Portal(s) Newly Activated"
         else:
-            subject = f"[FAILED] {group_name}: {len(group_failures)} Portal(s) Failed"
+            subject = f"[OUTAGE ALERT] {group_name}: {len(group_failures)} Portal(s) Unreachable"
 
         try:
             send_email(
